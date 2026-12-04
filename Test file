@@ -1,0 +1,691 @@
+"""Thigmotaxis analysis of 5 dpf zebrafish larvae (one larva per well, 6-well plate, top view).
+py -I analyze_thig.py <work_dir from track_thig.py> <out_dir> <video> <label>
+
+Position cleaning
+  - a detection is accepted if its darkness peak is >= 7 grey levels (noise peaks are 3-6), or >= 5 and within 8 px of
+    the last accepted position (continuity); isolated one-to-three-frame jumps away from a track (> 25 px out and back)
+    are removed; undetected frames are linearly interpolated (the larva is then mostly resting against the wall, where
+    the wall band hides it; coverage and longest gap reported per larva)
+  - each arena ellipse is mapped to a circle of the nominal well diameter (34.8 mm; 6-well plate): this corrects the
+    non-square pixels of the 720x480 video and the perspective of the outer wells
+  - 5-frame median + 5-frame mean smoothing; on a resting larva the smoothed speed stays < 0.8 mm/s (99.9th pct)
+Zones (primary, Schnorr et al. 2012 style): inner zone = central circle with half the well diameter (r <= 0.5 R, 25 %
+of the area), outer zone = the rest (the wall ring, 8.7 mm wide). Sensitivity: equal-area split (r <= 0.707 R) and a fixed
+4-mm wall band (~ one body length). A zone change is counted only when the larva stays >= 0.2 s in the new zone.
+"""
+import sys, os, json, numpy as np, pandas as pd, cv2
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+from scipy.ndimage import gaussian_filter
+
+WK, OUT, VIDEO, LABEL = sys.argv[1:5]
+for s in ("", "per_larva", "heatmaps", "trajectories", "QC"):
+    os.makedirs(os.path.join(OUT, s), exist_ok=True)
+META = json.load(open(os.path.join(WK, "video_meta.json"))) if os.path.exists(os.path.join(WK, "video_meta.json")) else None
+CAND = np.load(os.path.join(WK, "candidates.npy"))
+if META is None:
+    _c = cv2.VideoCapture(VIDEO); META = {"fps": _c.get(5), "width": int(_c.get(3)), "height": int(_c.get(4)), "frames": len(CAND)}
+FPS = META["fps"]; DT = 1 / FPS
+N = len(CAND); T_TOTAL = N * DT
+D_MM = 34.8; R_MM = D_MM / 2
+MOVE_MM_S = 2.0          # moving threshold on the smoothed track
+MIN_ZONE_S = 0.2
+REST_MIN_S = 5.0         # long inactivity episodes
+ZONES = {"half-radius (primary)": 0.5, "equal-area": 1 / np.sqrt(2), "4-mm wall band": (R_MM - 4.0) / R_MM}
+MW = json.load(open(os.path.join(WK, "wells_manual.json")))
+NOISE = json.load(open(os.path.join(WK, "noise.json")))["wells"]
+
+
+def to_arena(a, x, y):
+    """image px -> arena mm (circle of radius R_MM, centre 0,0)"""
+    c, s = np.cos(np.radians(a["angle"])), np.sin(np.radians(a["angle"]))
+    dx, dy = x - a["centre"][0], y - a["centre"][1]
+    u = (dx * c + dy * s) / (a["axes"][0] / 2); v = (-dx * s + dy * c) / (a["axes"][1] / 2)
+    X = u * c - v * s; Y = u * s + v * c
+    return X * R_MM, Y * R_MM
+
+
+DIST = np.load(os.path.join(WK, "disturbance.npy"))
+_dm = DIST > 0.005                                            # whole-plate disturbance (shadow / jolt / flicker)
+_dm = np.convolve(_dm.astype(int), np.ones(31, int), "same") > 0   # +- 0.5 s
+DISTURB = _dm
+_e = np.flatnonzero(np.diff(np.r_[0, DISTURB.astype(int), 0]))
+DISTURB_EPISODES = [(round(s / FPS, 1), round(t / FPS, 1)) for s, t in zip(_e[::2], _e[1::2])]
+
+
+def thresholds(k):
+    """per-well thresholds from that well's own noise (strongest candidate > 20 px from the strongest one):
+       start a track: peak >= noise p99 + 1; confirmation: >= noise p95 + 0.5; continue a track: >= noise p95"""
+    n = NOISE[str(k + 1)]
+    return {"start": n["p99"] + 1.0, "confirm": n["p95"] + 0.5, "continue": n["p95"]}
+
+
+def in_arena(cf, a, lim=1.05):
+    c_, s_ = np.cos(np.radians(a["angle"])), np.sin(np.radians(a["angle"]))
+    dx, dy = cf[:, 0] - a["centre"][0], cf[:, 1] - a["centre"][1]
+    u = (dx * c_ + dy * s_) / (a["axes"][0] / 2); v = (-dx * s_ + dy * c_) / (a["axes"][1] / 2)
+    return np.hypot(u, v) <= lim
+
+
+def track_raw(k):
+    """continuity tracking over up to 4 candidates per frame (see thresholds()):
+       - a candidate within 12 px (+1.5 px per missed frame, max 30) of the last position with peak >= 'continue' continues
+         the track (highest peak among those)
+       - otherwise the strongest candidate is accepted only if peak >= 'start', reachable from the last position
+         (<= 15 px + 9 px per elapsed frame, unless lost > 2 s) and confirmed by a candidate within 8 px (>= 'confirm') in each of
+         the next 3 frames
+       - frames inside whole-plate disturbances are undetected; isolated 1-3-frame spikes and short (< 0.5 s) disconnected
+         pieces are removed"""
+    T = thresholds(k); c = CAND[:, k]; L = len(c); ARX = AR[str(k + 1)]
+    x = np.full(L, np.nan); y = np.full(L, np.nan); pk = np.full(L, np.nan); acc = np.zeros(L, bool); last = None; lastf = -999
+    for f in range(L):
+        if DISTURB[f]:
+            continue
+        cf = c[f]; ok = np.isfinite(cf[:, 2])
+        if not ok.any():
+            continue
+        cf = cf[ok]; pick = None
+        cf = cf[in_arena(cf, ARX)]
+        if not len(cf):
+            continue
+        if last is not None:
+            rad = min(12 + 1.5 * (f - lastf - 1), 30)
+            dd = np.hypot(cf[:, 0] - last[0], cf[:, 1] - last[1]); near = (dd <= rad) & (cf[:, 2] >= T["continue"])
+            if near.any():
+                pick = cf[near][np.argmax(cf[near][:, 2])]
+        if pick is None:
+            b = cf[np.argmax(cf[:, 2])]; n_lost = f - lastf
+            if last is not None and n_lost <= 60 and np.hypot(b[0] - last[0], b[1] - last[1]) > 15 + 9 * (n_lost - 1):
+                continue
+            if b[2] >= T["start"]:
+                conf = True
+                for g in range(f + 1, min(f + 4, L)):
+                    cg = c[g]; okg = np.isfinite(cg[:, 2])
+                    if not (okg.any() and np.any((np.hypot(cg[okg, 0] - b[0], cg[okg, 1] - b[1]) <= 8) & (cg[okg, 2] >= T["confirm"]))):
+                        conf = False; break
+                if conf:
+                    pick = b
+        if pick is not None:
+            x[f], y[f], pk[f] = pick; acc[f] = True; last = (pick[0], pick[1]); lastf = f
+    idx = np.flatnonzero(acc)
+    for _ in range(2):
+        bad = []
+        for j in range(1, len(idx) - 1):
+            p, c_, n = idx[j - 1], idx[j], idx[j + 1]
+            if n - p <= 4:
+                dpc = np.hypot(x[c_] - x[p], y[c_] - y[p]); dcn = np.hypot(x[n] - x[c_], y[n] - y[c_]); dpn = np.hypot(x[n] - x[p], y[n] - y[p])
+                if dpc > 25 and dcn > 25 and dpn < 10:
+                    bad.append(c_)
+        acc[bad] = False; idx = np.flatnonzero(acc)
+    for _ in range(3):
+        idx = np.flatnonzero(acc)
+        if len(idx) < 3: break
+        brk = np.flatnonzero([np.hypot(x[b_] - x[a_], y[b_] - y[a_]) > 15 + 9 * (b_ - a_ - 1) for a_, b_ in zip(idx[:-1], idx[1:])])
+        seg_s = np.r_[0, brk + 1]; seg_e = np.r_[brk + 1, len(idx)]; changed = False
+        for s_, e_ in zip(seg_s, seg_e):
+            fr = idx[s_:e_]
+            if fr[-1] - fr[0] + 1 < 15 and s_ > 0 and e_ < len(idx):
+                acc[fr] = False; changed = True
+        if not changed: break
+    x[~acc] = np.nan; y[~acc] = np.nan; pk[~acc] = np.nan
+    return x, y, pk, acc
+
+
+def fit_arena(x, y, k):
+    """ellipse through the outer envelope of the tracked positions (98th-pct radius in 48 bins of the pitch-normalised angle)"""
+    cx, cy = MW["centres"][k]; sx, sy = MW["pitch_x"] / 2, MW["pitch_y"] / 2; e = None
+    ok = np.isfinite(x); x, y = x[ok], y[ok]
+    if len(x) < 300: return None, 0
+    for _ in range(5):
+        ang = np.arctan2((y - cy) / sy, (x - cx) / sx); r = np.hypot(x - cx, y - cy); pts = []
+        b = np.linspace(-np.pi, np.pi, 49)
+        for b0, b1 in zip(b[:-1], b[1:]):
+            m = (ang >= b0) & (ang < b1)
+            if m.sum() >= 15:
+                sel = np.flatnonzero(m); j = sel[np.argsort(r[sel])[int(0.98 * (len(sel) - 1))]]; pts.append((x[j], y[j]))
+        if len(pts) < 40: return None, len(pts)
+        e = cv2.fitEllipse(np.float32(pts)); cx, cy = e[0]
+    okc = abs(e[0][0] - MW["centres"][k][0]) < 0.35 * sx * 2 and abs(e[0][1] - MW["centres"][k][1]) < 0.35 * sy * 2
+    oks = 0.6 * sx * 2 < max(e[1]) < 1.15 * max(sx, sy) * 2
+    return (e, len(pts)) if okc and oks else (None, -len(pts))
+
+
+def fill(x, y, a):
+    """gaps filled in POLAR coordinates about the arena centre: a larva lost and re-found at the wall stays at the wall"""
+    cx, cy = a["centre"]; c_, s_ = np.cos(np.radians(a["angle"])), np.sin(np.radians(a["angle"]))
+    dx, dy = x - cx, y - cy
+    u = (dx * c_ + dy * s_) / (a["axes"][0] / 2); v = (-dx * s_ + dy * c_) / (a["axes"][1] / 2)
+    rr = np.hypot(u, v); th = np.arctan2(v, u)
+    ok = np.isfinite(th); th_u = th.copy(); th_u[ok] = np.unwrap(th[ok])
+    rr = pd.Series(rr).interpolate(limit_direction="both").values; th_u = pd.Series(th_u).interpolate(limit_direction="both").values
+    u, v = rr * np.cos(th_u) * a["axes"][0] / 2, rr * np.sin(th_u) * a["axes"][1] / 2
+    return cx + u * c_ - v * s_, cy + u * s_ + v * c_
+
+
+# ---- arenas = image-based inner-wall rings x 1.12 (ring_fit2.py; independent of larval behaviour) ----
+_R = json.load(open(os.path.join(WK, "rings.json")))
+AR = {k: dict(centre=v["centre"], axes=v["axes"], angle=v["angle"],
+              source=f"{v['source']} (support {v['support_rays']}/120 rays), arena = ring x 1.12") for k, v in _R.items()}
+json.dump(AR, open(os.path.join(WK, "arenas.json"), "w"), indent=1)
+# noise per well recomputed from candidates INSIDE the arena (x 1.10) only, non-disturbed frames: strongest in-arena
+# candidate > 40 px (~2 body lengths) from the strongest in-arena candidate
+for _k in range(6):
+    _c = CAND[~DISTURB, _k].copy(); _a = AR[str(_k + 1)]
+    _flat = _c.reshape(-1, 3); _ins = np.zeros(len(_flat), bool); _f = np.isfinite(_flat[:, 2])
+    _ins[_f] = in_arena(_flat[_f], _a)
+    # static spots (same 4-px cell in > 1 % of frames: debris, wall marks, a resting larva) are not noise
+    _cell = np.where(_f, (np.nan_to_num(_flat[:, 0]) // 4) * 1000 + np.nan_to_num(_flat[:, 1]) // 4, -1)
+    _u, _inv, _cnt = np.unique(_cell, return_inverse=True, return_counts=True)
+    _static = (_cnt[_inv] > 0.01 * len(_c)) & _f
+    _flat[~_ins | _static] = np.nan; _c = _flat.reshape(_c.shape)
+    _pk = np.where(np.isfinite(_c[:, :, 2]), _c[:, :, 2], -1); _o = np.argsort(-_pk, 1)
+    _c = np.take_along_axis(_c, _o[:, :, None], 1); _top = _c[:, 0]
+    _sec = np.full(len(_c), 2.5)
+    for _j in range(1, _c.shape[1]):
+        _far = (np.hypot(_c[:, _j, 0] - _top[:, 0], _c[:, _j, 1] - _top[:, 1]) > 40) & np.isfinite(_c[:, _j, 2])
+        _sec = np.where(_far & (_c[:, _j, 2] > _sec), _c[:, _j, 2], _sec)
+    NOISE[str(_k + 1)].update(p50=float(np.percentile(_sec, 50)), p95=float(np.percentile(_sec, 95)), p99=float(np.percentile(_sec, 99)),
+                              top_p50=float(np.nanpercentile(_top[:, 2], 50)) if np.isfinite(_top[:, 2]).any() else 0.0,
+                              method="in-arena candidates (<= 1.05 x arena), static spots removed, > 40 px from the strongest, non-disturbed frames")
+json.dump(NOISE, open(os.path.join(WK, "noise_in_arena.json"), "w"), indent=1)
+RAW, WELLINFO = {}, {}
+_exf = os.path.join(WK, "exclude_wells.json")
+EXCL = {int(k): v for k, v in json.load(open(_exf)).items()} if os.path.exists(_exf) else {}
+for k in range(6):
+    x, y, pk, acc = track_raw(k); RAW[k + 1] = (x, y, pk, acc); T_ = thresholds(k)
+    strong = np.isfinite(pk) & (pk >= T_["start"])
+    xs_ = x[acc]; ys_ = y[acc]
+    span = np.hypot(np.ptp(xs_), np.ptp(ys_)) if acc.sum() > 1 else 0.0
+    WELLINFO[k + 1] = {"detected frames %": round(100 * acc.mean(), 1), "strong detections %": round(100 * strong.mean(), 2),
+                       "position span px": round(float(span), 1), **{f"threshold {n}": round(v, 2) for n, v in T_.items()},
+                       "detection quality": "good" if acc.mean() >= 0.5 else ("low (20-50 % of frames)" if acc.mean() >= 0.2 else "insufficient"), "noise p50": round(NOISE[str(k + 1)]["p50"], 2), "arena support rays": _R[str(k + 1)]["support_rays"]}
+    if k + 1 not in EXCL and (strong.mean() < 0.01 or acc.mean() < 0.20):
+        EXCL[k + 1] = (f"no larva detectable: tracked in {100 * acc.mean():.1f} % of frames, strong detections "
+                       f"{100 * strong.mean():.2f} % (larva absent, or immobile for the whole test and hidden in the background)")
+_bg = np.load(os.path.join(WK, "background90.npy")).astype(np.uint8)
+_v = cv2.resize(cv2.cvtColor(cv2.createCLAHE(3.0, (8, 8)).apply(_bg), cv2.COLOR_GRAY2BGR), None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+for k in range(1, 7):
+    x, y, pk, acc = RAW[k]
+    for xx_, yy_ in zip(x[acc][::4], y[acc][::4]): cv2.circle(_v, (int(xx_ * 2), int(yy_ * 2)), 1, (0, 0, 255), -1)
+    a = AR[str(k)]
+    for s, col in ((1.0, (0, 255, 0)), (0.5, (255, 200, 0))):
+        cv2.ellipse(_v, ((a["centre"][0] * 2, a["centre"][1] * 2), (a["axes"][0] * 2 * s, a["axes"][1] * 2 * s), a["angle"]), col, 2)
+    cv2.putText(_v, str(k) + (" X" if k in EXCL else ""), (int(a["centre"][0] * 2) - 10, int(a["centre"][1] * 2) + 10), 0, 1.1, (0, 255, 255), 2)
+cv2.imwrite(os.path.join(OUT, "QC", "arena_check.jpg"), _v)
+P = np.full((N, 6, 4), np.nan)
+
+
+def clean(a_unused, k):
+    x, y, pk, acc = RAW[k + 1]
+    gaps = np.diff(np.flatnonzero(np.diff(np.r_[0, (~acc).astype(int), 0])).reshape(-1, 2), axis=1).ravel() if (~acc).any() else np.array([0])
+    if acc.sum() < 2:
+        return x, y, acc, gaps
+    xf, yf = fill(x.copy(), y.copy(), AR[str(k + 1)])
+    return xf, yf, acc, gaps
+
+
+def runs(mask):
+    e = np.flatnonzero(np.diff(np.r_[0, mask.astype(int), 0])); return e[::2], e[1::2]
+
+
+def debounce(state, n):
+    """switch zone only when the new zone is kept for >= n frames (short excursions keep the previous zone)"""
+    out = np.empty_like(state); cur = state[0]; f = 0; L = len(state)
+    while f < L:
+        if state[f] == cur:
+            out[f] = cur; f += 1; continue
+        g = f
+        while g < L and state[g] != cur:
+            g += 1
+        if g - f >= n:
+            cur = state[f]
+        out[f:g] = cur if g - f < n else state[f]; f = g
+    return out
+
+
+rows, permin, tracks, qc, sens = [], [], {}, [], []
+WELLS = [k for k in range(1, 7) if k not in EXCL]
+BOUTS, TURNS, IBIS = [], {}, {}
+for k in WELLS:
+    a = AR[str(k)]
+    xi, yi, acc, gaps = clean(None, k - 1)
+    X, Y = to_arena(a, xi, yi)
+    sm = lambda v: pd.Series(v).rolling(5, center=True, min_periods=1).median().rolling(5, center=True, min_periods=1).mean().values
+    X, Y = sm(X), sm(Y)
+    r = np.hypot(X, Y); rho = np.clip(r / R_MM, 0, 1)
+    wall_d = np.clip(R_MM - r, 0, None)
+    step = np.r_[0, np.hypot(np.diff(X), np.diff(Y))]; speed = step / DT
+    # frames inside undetected gaps > 1 s: the filled path counts as distance (the larva did get from A to B) but not as
+    # swim bouts / active time (bout timing inside the gap is unknown)
+    long_gap = np.zeros(N, bool)
+    gs, ge = runs(~acc)
+    for s_, e_ in zip(gs, ge):
+        if e_ - s_ > FPS: long_gap[s_:e_] = True
+    moving = (speed > MOVE_MM_S) & ~long_gap
+    # bouts: moving runs, gaps <= 2 frames merged, >= 2 frames long
+    mv = moving.copy(); s0, e0 = runs(~mv)
+    for s_, e_ in zip(s0, e0):
+        if 0 < s_ and e_ < len(mv) and e_ - s_ <= 2 and not long_gap[s_:e_].any(): mv[s_:e_] = True
+    bs, be = runs(mv); keep = (be - bs) >= 2; bs, be = bs[keep], be[keep]
+    bout_mask = np.zeros(N, bool)
+    for s_, e_ in zip(bs, be): bout_mask[s_:e_] = True
+    dist = step * (bout_mask | (long_gap & (speed > MOVE_MM_S)))
+    bout_d = np.array([dist[s_:e_].sum() for s_, e_ in zip(bs, be)])
+    bout_v = np.array([speed[s_:e_].max() for s_, e_ in zip(bs, be)])
+    rs, re_ = runs(~bout_mask); rest_long = (re_ - rs) * DT >= REST_MIN_S
+    D_tot = dist.sum()
+    tracks[k] = pd.DataFrame({"frame": np.arange(N), "time_s": np.arange(N) * DT, "x_mm": X, "y_mm": Y, "dist_from_centre_mm": r,
+                              "dist_from_wall_mm": wall_d, "speed_mm_s": speed, "moving": bout_mask, "detected": acc, "x_px": xi, "y_px": yi})
+    res = {"larva": f"{LABEL}_well{k}", "well": k, "test_duration_s": round(T_TOTAL, 1)}
+    for zn, thr in ZONES.items():
+        inner = debounce(rho <= thr, int(round(MIN_ZONE_S * FPS)))
+        ins, ine = runs(inner)
+        entries = int(np.sum(np.diff(inner.astype(int)) == 1))
+        lat = ins[0] * DT if len(ins) else T_TOTAL
+        d_in = dist[inner].sum(); d_out = dist[~inner].sum()
+        rec = {"zone definition": zn, "inner radius (fraction of R)": round(thr, 3), "inner radius mm": round(thr * R_MM, 2),
+               "outer zone time s": round((~inner).sum() * DT, 2), "inner zone time s": round(inner.sum() * DT, 2),
+               "outer zone time %": round(100 * (~inner).mean(), 2), "inner zone time %": round(100 * inner.mean(), 2),
+               "outer zone distance mm": round(d_out, 1), "inner zone distance mm": round(d_in, 1),
+               "outer distance % of total": round(100 * d_out / D_tot, 1) if D_tot > 0 else np.nan,
+               "inner zone entries": entries, "latency to first inner entry s": round(lat, 2),
+               "mean inner visit s": round(np.mean(ine - ins) * DT, 2) if len(ins) else 0.0}
+        sens.append({"larva": res["larva"], **rec})
+        if zn.startswith("half"):
+            res.update({k2: v for k2, v in rec.items() if k2 not in ("zone definition", "inner radius (fraction of R)", "inner radius mm")})
+            inner_p = inner
+    res.update({
+        "thigmotaxis index (outer time %)": res["outer zone time %"],
+        "mean distance from wall mm": round(wall_d.mean(), 2),
+        "median distance from wall mm": round(np.median(wall_d), 2),
+        "time within 2 mm of wall %": round(100 * (wall_d <= 2).mean(), 2),
+        "total distance mm": round(D_tot, 1),
+        "mean speed mm/s (whole test)": round(D_tot / T_TOTAL, 3),
+        "mean speed while moving mm/s": round(speed[bout_mask].mean(), 2) if bout_mask.any() else 0.0,
+        "max speed mm/s (5-frame smoothed)": round(speed.max(), 1),
+        "active time %": round(100 * bout_mask.mean(), 2),
+        "number of swim bouts": len(bs),
+        "bout frequency per min": round(len(bs) / (T_TOTAL / 60), 2),
+        "mean bout duration s": round(np.mean(be - bs) * DT, 3) if len(bs) else 0.0,
+        "mean bout distance mm": round(bout_d.mean(), 2) if len(bs) else 0.0,
+        "mean bout peak speed mm/s": round(bout_v.mean(), 2) if len(bs) else 0.0,
+        "inactive episodes >= 5 s": int(rest_long.sum()),
+        "time in inactive episodes >= 5 s s": round(((re_ - rs)[rest_long]).sum() * DT, 1),
+        "habituation: outer time slope %/min": np.nan, "habituation: distance slope mm/min per min": np.nan,
+    })
+    # ---------------- extended larval parameters ----------------
+    th_ = np.arctan2(Y, X)                                   # polar angle (image orientation, y down)
+    ins, ine = runs(inner_p); vis_d = (ine - ins) * DT
+    cross = 0
+    for s_, e_ in zip(ins, ine):
+        if s_ > 0 and e_ < N and abs(np.angle(np.exp(1j * (th_[e_] - th_[s_ - 1])))) >= np.pi / 2:
+            cross += 1
+    dX, dY = np.r_[0, np.diff(X)], np.r_[0, np.diff(Y)]
+    ur, vr = X / np.maximum(r, 1e-6), Y / np.maximum(r, 1e-6)
+    v_rad = dX * ur + dY * vr; v_tan = -dX * vr + dY * ur      # radial / tangential step components (mm per frame)
+    near_w = (wall_d <= 4.0) & bout_mask
+    stepn = np.hypot(dX, dY)
+    wfi = np.abs(v_tan[near_w]).sum() / stepn[near_w].sum() if stepn[near_w].sum() > 0 else np.nan
+    dth = np.r_[0, np.angle(np.exp(1j * np.diff(th_)))]
+    at_w = (rho >= 0.75) & bout_mask
+    cw = dth[at_w][dth[at_w] > 0].sum(); ccw = -dth[at_w][dth[at_w] < 0].sum()
+    # exploration
+    gx = np.floor(X).astype(int); gy = np.floor(Y).astype(int)
+    cells = {(i, j) for i in range(-18, 18) for j in range(-18, 18) if np.hypot(i + 0.5, j + 0.5) <= R_MM}
+    visited = set(zip(gx, gy)) & cells
+    sect = ((th_[rho >= 0.75] + np.pi) / (2 * np.pi) * 36).astype(int) % 36
+    # bout kinematics
+    ibi = np.array([(s2 - e1) * DT for e1, s2 in zip(be[:-1], bs[1:]) if not long_gap[e1:s2].any() and not DISTURB[e1:s2].any()])
+    hd, straight = [], []
+    for s_, e_ in zip(bs, be):
+        nx, ny = X[e_ - 1] - X[max(s_ - 1, 0)], Y[e_ - 1] - Y[max(s_ - 1, 0)]
+        pl = step[s_:e_].sum(); hd.append(np.arctan2(ny, nx) if np.hypot(nx, ny) > 0.2 else np.nan)
+        straight.append(np.hypot(nx, ny) / pl if pl > 0.5 else np.nan)
+    hd = np.array(hd); straight = np.array(straight)
+    turns = []
+    for j in range(1, len(bs)):
+        if np.isfinite(hd[j]) and np.isfinite(hd[j - 1]) and (bs[j] - be[j - 1]) * DT <= 5 and not long_gap[be[j - 1]:bs[j]].any():
+            turns.append(np.angle(np.exp(1j * (hd[j] - hd[j - 1]))))
+    turns = np.degrees(np.array(turns))
+    fast = bout_v > 20.0
+    first5 = np.arange(N) * DT < 300
+    act_in = bout_mask[inner_p].mean() * 100 if inner_p.any() else np.nan
+    act_out = bout_mask[~inner_p].mean() * 100
+    sp_in = speed[bout_mask & inner_p].mean() if (bout_mask & inner_p).any() else np.nan
+    sp_out = speed[bout_mask & ~inner_p].mean() if (bout_mask & ~inner_p).any() else np.nan
+    i_fb = np.flatnonzero(bout_mask)
+    res.update({
+        # thigmotaxis / spatial
+        "wall preference index (outer time % / 75 %)": round(res["outer zone time %"] / 75.0, 3),
+        "mean normalised distance from centre (0-1)": round(rho.mean(), 3),
+        "time within 1 mm of wall %": round(100 * (wall_d <= 1).mean(), 2),
+        "ring 1 time % (0-25 % radius)": round(100 * (rho < 0.25).mean(), 2),
+        "ring 2 time % (25-50 % radius)": round(100 * ((rho >= 0.25) & (rho < 0.5)).mean(), 2),
+        "ring 3 time % (50-75 % radius)": round(100 * ((rho >= 0.5) & (rho < 0.75)).mean(), 2),
+        "ring 4 time % (75-100 % radius)": round(100 * (rho >= 0.75).mean(), 2),
+        "max inner visit s": round(vis_d.max(), 2) if len(vis_d) else 0.0,
+        "centre crossings (wall to wall through inner zone)": int(cross),
+        "wall-following index (tangential share of movement within 4 mm of wall)": round(wfi, 3) if np.isfinite(wfi) else np.nan,
+        "wall circling: laps along the wall": round((cw + ccw) / (2 * np.pi), 2),
+        "wall circling: clockwise % (camera view)": round(100 * cw / (cw + ccw), 1) if cw + ccw > 0 else np.nan,
+        "wall circling: direction bias (0 = none, 1 = one direction)": round(abs(cw - ccw) / (cw + ccw), 3) if cw + ccw > 0 else np.nan,
+        "area explored % (1-mm grid)": round(100 * len(visited) / len(cells), 1),
+        "wall coverage % (36 sectors at the wall)": round(100 * len(np.unique(sect)) / 36, 1),
+        # bout kinematics
+        "latency to first swim bout s": round(bs[0] * DT, 2) if len(bs) else T_TOTAL,
+        "mean inter-bout interval s": round(ibi.mean(), 3) if len(ibi) else np.nan,
+        "median inter-bout interval s": round(np.median(ibi), 3) if len(ibi) else np.nan,
+        "inter-bout interval CV": round(ibi.std() / ibi.mean(), 3) if len(ibi) > 1 else np.nan,
+        "mean bout speed mm/s": round(np.mean([speed[s_:e_].mean() for s_, e_ in zip(bs, be)]), 2) if len(bs) else 0.0,
+        "fast (burst-like) bouts, peak > 20 mm/s": int(fast.sum()),
+        "fast bouts % of bouts": round(100 * fast.mean(), 2) if len(bs) else 0.0,
+        "mean absolute turn angle between bouts deg": round(np.abs(turns).mean(), 1) if len(turns) else np.nan,
+        "large turns (> 60 deg) % of bouts": round(100 * (np.abs(turns) > 60).mean(), 1) if len(turns) else np.nan,
+        "turn bias (clockwise - anticlockwise) / all": round(((turns > 0).sum() - (turns < 0).sum()) / len(turns), 3) if len(turns) else np.nan,
+        "meander deg/mm": round(np.abs(turns).sum() / D_tot, 2) if len(turns) and D_tot > 0 else np.nan,
+        "longest inactive period s": round(((re_ - rs).max()) * DT, 1) if len(rs) else 0.0,
+        # zone-specific activity
+        "active time in outer zone %": round(act_out, 2),
+        "active time in inner zone %": round(act_in, 2) if np.isfinite(act_in) else np.nan,
+        "speed while moving, outer zone mm/s": round(sp_out, 2) if np.isfinite(sp_out) else np.nan,
+        "speed while moving, inner zone mm/s": round(sp_in, 2) if np.isfinite(sp_in) else np.nan,
+        # first vs second half
+        "outer zone time % 0-5 min": round(100 * (~inner_p[first5]).mean(), 2),
+        "outer zone time % 5-10 min": round(100 * (~inner_p[~first5]).mean(), 2),
+        "distance mm 0-5 min": round(dist[first5].sum(), 1),
+        "distance mm 5-10 min": round(dist[~first5].sum(), 1),
+        "active time % 0-5 min": round(100 * bout_mask[first5].mean(), 2),
+        "active time % 5-10 min": round(100 * bout_mask[~first5].mean(), 2),
+    })
+    BOUTS.append(pd.DataFrame({"larva": res["larva"], "start_s": bs * DT, "duration_s": (be - bs) * DT, "distance_mm": bout_d,
+                               "peak_speed_mm_s": bout_v,
+                               "zone": np.where(inner_p[bs], "inner", "outer"), "dist_from_wall_mm": wall_d[bs]}))
+    TURNS[res["larva"]] = turns; IBIS[res["larva"]] = ibi
+    # per minute
+    mn = (np.arange(N) * DT // 60).astype(int) + 1
+    bst = np.zeros(N, bool); bst[bs] = True
+    pm = pd.DataFrame({"minute": mn, "outer": ~inner_p, "dist": dist, "act": bout_mask, "wd": wall_d, "bst": bst}).groupby("minute").agg(
+        duration_s=("outer", lambda v: len(v) * DT), outer_time_pct=("outer", lambda v: 100 * v.mean()),
+        distance_mm=("dist", "sum"), active_pct=("act", lambda v: 100 * v.mean()), mean_wall_distance_mm=("wd", "mean"),
+        swim_bouts=("bst", "sum"))
+    pm = pm[pm.duration_s >= 30]
+    pm["distance_mm_per_min"] = pm.distance_mm / pm.duration_s * 60
+    mi = pm.index.values.astype(float)
+    res["habituation: outer time slope %/min"] = round(float(np.polyfit(mi, pm.outer_time_pct, 1)[0]), 3)
+    res["habituation: distance slope mm/min per min"] = round(float(np.polyfit(mi, pm.distance_mm_per_min, 1)[0]), 3)
+    pm.insert(0, "larva", res["larva"]); permin.append(pm.reset_index())
+    rows.append(res)
+    qc.append({"larva": res["larva"], "arena source": a["source"], "arena centre px": [round(v, 1) for v in a["centre"]],
+               "arena axes px": [round(v, 1) for v in a["axes"]], "arena angle deg": round(a["angle"], 1),
+               "frames with larva detected %": round(100 * acc.mean(), 1), "gaps > 1 s": int((gaps > FPS).sum()),
+               "longest gap s": round(gaps.max() * DT, 1), "outer zone time % (detected frames only)": round(100 * (rho[acc] > 0.5).mean(), 2), "outer zone time % (reported, gaps filled)": res["outer zone time %"], "disturbance frames excluded": int(DISTURB.sum()), **WELLINFO[k]})
+    tracks[k].to_csv(os.path.join(OUT, "per_larva", f"{res['larva']}_trajectory.csv"), index=False)
+
+S = pd.DataFrame(rows); PM = pd.concat(permin, ignore_index=True); SE = pd.DataFrame(sens); QC = pd.DataFrame(qc)
+QCX = pd.DataFrame([{"well": k, "status": ("excluded: " + EXCL[k]) if k in EXCL else "analysed", "arena source": AR[str(k)]["source"], **WELLINFO[k]} for k in range(1, 7)])
+num = S.select_dtypes("number").drop(columns=["well", "test_duration_s"])
+summary = pd.DataFrame({"mean": num.mean(), "SEM": num.sem(), "median": num.median(), "min": num.min(), "max": num.max(), "n": num.count()}).round(3)
+S.to_csv(os.path.join(OUT, f"{LABEL}_per_larva_results.csv"), index=False)
+SW = S.set_index("well")
+BT = pd.concat(BOUTS, ignore_index=True).round(3)
+
+# ---- tests against chance (one-sample Wilcoxon signed-rank, n larvae; with n = 6 the smallest possible p is 0.016 one-sided)
+from scipy.stats import wilcoxon as _wx
+def wilcoxon(v, alternative="two-sided"):
+    v = np.asarray(v, float); v = v[np.isfinite(v)]
+    if len(v) < 3 or not np.any(v != 0):
+        class _R: statistic = np.nan; pvalue = np.nan
+        return _R()
+    return _wx(v, alternative=alternative)
+band_area = 100 * (1 - ((R_MM - 4) / R_MM) ** 2)
+tests = []
+for col, ref, why in (("outer zone time %", 75.0, "random swimming (outer zone = 75 % of the area)"),
+                      ("ring 4 time % (75-100 % radius)", 100 * (1 - 0.75 ** 2), "random swimming (outer ring = 43.75 % of the area)"),
+                      ("wall-following index (tangential share of movement within 4 mm of wall)", 2 / np.pi, "random direction of movement (mean |sin| = 2/pi = 0.637)")):
+    v = S[col].dropna().values
+    st_ = wilcoxon(v - ref, alternative="greater")
+    tests.append({"parameter": col, "chance level": round(ref, 3), "chance basis": why, "n": len(v), "mean": round(v.mean(), 3),
+                  "larvae above chance": int((v > ref).sum()), "Wilcoxon W": st_.statistic if st_ else np.nan,
+                  "p (one-sided, > chance)": round(st_.pvalue, 4) if st_ else np.nan})
+for zn_, ref in (("equal-area", 50.0), ("4-mm wall band", band_area)):
+    v = SE[SE["zone definition"] == zn_]["outer zone time %"].values
+    st_ = wilcoxon(v - ref, alternative="greater")
+    tests.append({"parameter": f"outer zone time % ({zn_})", "chance level": round(ref, 2), "chance basis": "random swimming (area share)",
+                  "n": len(v), "mean": round(v.mean(), 2), "larvae above chance": int((v > ref).sum()), "Wilcoxon W": st_.statistic,
+                  "p (one-sided, > chance)": round(st_.pvalue, 4)})
+for a_, b_ in (("outer zone time % 0-5 min", "outer zone time % 5-10 min"), ("distance mm 0-5 min", "distance mm 5-10 min"),
+               ("active time % 0-5 min", "active time % 5-10 min")):
+    d_ = S[b_] - S[a_]; st_ = wilcoxon(d_)
+    tests.append({"parameter": f"{b_} vs {a_} (paired)", "chance level": np.nan, "chance basis": "first vs second half of the test",
+                  "n": len(d_), "mean": round(d_.mean(), 2), "larvae above chance": int((d_ > 0).sum()),
+                  "Wilcoxon W": st_.statistic if st_ else np.nan, "p (one-sided, > chance)": round(st_.pvalue, 4) if st_ else np.nan})
+TESTS = pd.DataFrame(tests).rename(columns={"larvae above chance": "larvae above chance / increased", "p (one-sided, > chance)": "p (one-sided vs chance; two-sided for halves)"})
+
+# ---------------- figures ----------------
+cm = LinearSegmentedColormap.from_list("h", ["#ffffff", "#fff3b0", "#ffb347", "#e4572e", "#7b1e3a", "#2d0a1f"])
+
+
+def heat(X, Y, bins=0.25, sig=0.6):
+    rr = np.hypot(X, Y); f = np.where(rr > R_MM * 0.99, R_MM * 0.99 / np.maximum(rr, 1e-9), 1.0)   # wall-band points onto the wall
+    X, Y = X * f, Y * f
+    e = np.arange(-R_MM, R_MM + bins, bins)
+    H, _, _ = np.histogram2d(X, Y, bins=[e, e]); H = gaussian_filter(H.T, sig / bins)
+    H = H / H.sum() * 100 / (bins * bins) if H.sum() else H    # % of time per mm2
+    yy, xx = np.mgrid[0:len(e) - 1, 0:len(e) - 1]; cc = (len(e) - 1) / 2
+    H[np.hypot(xx - cc + 0.5, yy - cc + 0.5) * bins > R_MM] = np.nan
+    return H, e
+
+
+def draw(ax, H, e, title, vmax):
+    im = ax.imshow(H, extent=[e[0], e[-1], e[-1], e[0]], cmap=cm, vmin=0, vmax=vmax, interpolation="bilinear")
+    t = np.linspace(0, 2 * np.pi, 400)
+    ax.plot(R_MM * np.cos(t), R_MM * np.sin(t), color="k", lw=1.2)
+    ax.plot(0.5 * R_MM * np.cos(t), 0.5 * R_MM * np.sin(t), color="#1f77b4", lw=1, ls="--")
+    ax.set_aspect("equal"); ax.set_xlim(-R_MM * 1.03, R_MM * 1.03); ax.set_ylim(R_MM * 1.03, -R_MM * 1.03); ax.axis("off")
+    ax.set_title(title, fontsize=9); return im
+
+
+Hs = {k: heat(tracks[k].x_mm.values, tracks[k].y_mm.values) for k in tracks}
+vmax = np.nanpercentile(np.concatenate([h[0][np.isfinite(h[0])].ravel() for h in Hs.values()]), 99.5)
+for k in tracks:
+    fig, ax = plt.subplots(figsize=(4.2, 4.2))
+    im = draw(ax, *Hs[k], f"{LABEL} well {k}: outer {SW.loc[k, 'outer zone time %']:.0f}% of time", vmax)
+    fig.colorbar(im, ax=ax, fraction=0.046, label="% of time per mm²")
+    for ext in ("png", "pdf"):
+        fig.savefig(os.path.join(OUT, "heatmaps", f"{LABEL}_well{k}_heatmap.{ext}"), dpi=600, bbox_inches="tight")
+    plt.close(fig)
+fig, axs = plt.subplots(2, 3, figsize=(11, 7.6))
+for k, ax in ((k_, axs.ravel()[k_ - 1]) for k_ in tracks):
+    im = draw(ax, *Hs[k], f"well {k}: outer {SW.loc[k, 'outer zone time %']:.0f}%", vmax)
+for k_ in EXCL: axs.ravel()[k_ - 1].axis("off"); axs.ravel()[k_ - 1].set_title(f"well {k_}: excluded", fontsize=9)
+fig.colorbar(im, ax=axs, fraction=0.025, label="% of time per mm²")
+fig.suptitle(f"{LABEL}: occupancy heatmaps (dashed = inner zone, half the well diameter)")
+fig.savefig(os.path.join(OUT, f"{LABEL}_all_larvae_heatmaps.png"), dpi=600, bbox_inches="tight"); plt.close(fig)
+allX = np.concatenate([tracks[k].x_mm for k in tracks]); allY = np.concatenate([tracks[k].y_mm for k in tracks])
+Hg, eg = heat(allX, allY)
+fig, ax = plt.subplots(figsize=(5, 5)); im = draw(ax, Hg, eg, f"{LABEL}: all {len(tracks)} larvae pooled", np.nanpercentile(Hg, 99.5))
+fig.colorbar(im, ax=ax, fraction=0.046, label="% of time per mm²")
+for ext in ("png", "pdf"):
+    fig.savefig(os.path.join(OUT, f"{LABEL}_group_heatmap.{ext}"), dpi=600, bbox_inches="tight")
+plt.close(fig)
+# trajectories
+fig, axs = plt.subplots(2, 3, figsize=(11, 7.6))
+for k, ax in ((k_, axs.ravel()[k_ - 1]) for k_ in tracks):
+    d = tracks[k]; sc = ax.scatter(d.x_mm[::2], d.y_mm[::2], c=d.time_s[::2] / 60, s=0.4, cmap="viridis", lw=0)
+    t = np.linspace(0, 2 * np.pi, 400); ax.plot(R_MM * np.cos(t), R_MM * np.sin(t), "k", lw=1); ax.plot(0.5 * R_MM * np.cos(t), 0.5 * R_MM * np.sin(t), "#1f77b4", lw=1, ls="--")
+    ax.set_aspect("equal"); ax.set_xlim(-R_MM * 1.03, R_MM * 1.03); ax.set_ylim(R_MM * 1.03, -R_MM * 1.03); ax.axis("off")
+    ax.set_title(f"well {k}: {SW.loc[k, 'total distance mm']:.0f} mm", fontsize=9)
+for k_ in EXCL: axs.ravel()[k_ - 1].axis("off"); axs.ravel()[k_ - 1].set_title(f"well {k_}: excluded", fontsize=9)
+fig.colorbar(sc, ax=axs, fraction=0.025, label="time (min)")
+fig.savefig(os.path.join(OUT, "trajectories", f"{LABEL}_trajectories.png"), dpi=400, bbox_inches="tight"); plt.close(fig)
+# radial occupancy (area-normalised: uniform random swimming = 1)
+fig, ax = plt.subplots(figsize=(6, 4)); be = np.linspace(0, 1, 21)
+for k in tracks:
+    rho = tracks[k].dist_from_centre_mm.values / R_MM; h, _ = np.histogram(np.clip(rho, 0, 0.9999), be)
+    area = np.diff(be ** 2); ax.plot((be[:-1] + be[1:]) / 2, (h / h.sum()) / area, lw=1, label=f"well {k}")
+ax.axhline(1, color="0.5", ls=":", lw=1); ax.axvline(0.5, color="#1f77b4", ls="--", lw=1)
+ax.set_xlabel("distance from centre (fraction of well radius)"); ax.set_ylabel("occupancy / area (1 = uniform)")
+ax.set_yscale("log"); ax.legend(fontsize=7, ncol=2); ax.set_title(f"{LABEL}: radial occupancy")
+fig.tight_layout(); fig.savefig(os.path.join(OUT, f"{LABEL}_radial_occupancy.png"), dpi=400); plt.close(fig)
+# per-minute
+fig, axs = plt.subplots(1, 3, figsize=(13, 3.8))
+for c, lab, ax in (("outer_time_pct", "outer zone time (%)", axs[0]), ("distance_mm_per_min", "distance (mm/min)", axs[1]), ("mean_wall_distance_mm", "distance from wall (mm)", axs[2])):
+    for k, g in PM.groupby("larva"): ax.plot(g.minute, g[c], color="0.75", lw=0.8)
+    mu, se = PM.groupby("minute")[c].mean(), PM.groupby("minute")[c].sem()
+    ax.errorbar(mu.index, mu, se, color="#c0392b", lw=1.8, capsize=3, marker="o", ms=4)
+    ax.set_xlabel("minute"); ax.set_ylabel(lab); ax.set_xticks(mu.index)
+fig.suptitle(f"{LABEL}: time course (grey = individual larvae, red = mean ± SEM)"); fig.tight_layout()
+fig.savefig(os.path.join(OUT, f"{LABEL}_time_course.png"), dpi=400); plt.close(fig)
+# key parameter bars
+keys = ["outer zone time %", "outer zone distance mm", "inner zone entries", "latency to first inner entry s", "mean distance from wall mm",
+        "total distance mm", "active time %", "bout frequency per min", "mean bout distance mm"]
+fig, axs = plt.subplots(1, len(keys), figsize=(2.1 * len(keys), 3.4))
+for c, ax in zip(keys, axs):
+    v = S[c].values; ax.bar([0], [v.mean()], yerr=[pd.Series(v).sem()], color="#8fb9d9", capsize=4, width=0.6)
+    ax.scatter(np.random.default_rng(0).uniform(-0.15, 0.15, len(v)), v, s=14, color="k", zorder=3)
+    ax.set_xticks([]); ax.set_title(c, fontsize=8); ax.set_xlim(-0.6, 0.6)
+fig.suptitle(f"{LABEL}: mean ± SEM, dots = larvae (n = {len(S)})"); fig.tight_layout()
+fig.savefig(os.path.join(OUT, f"{LABEL}_key_parameters.png"), dpi=400); plt.close(fig)
+
+# QC frames: 12 random frames per well with the cleaned position
+CL = {k: clean(None, k - 1)[:3] for k in WELLS}
+cap = cv2.VideoCapture(VIDEO); rng = np.random.default_rng(3); fr = np.sort(rng.integers(0, N, 12)); tiles = []
+for f in fr:
+    cap.set(cv2.CAP_PROP_POS_FRAMES, int(f)); ok, im = cap.read(); row = []
+    for k in WELLS:
+        a = AR[str(k)]; xi, yi, acc = CL[k]
+        cx, cy = map(int, a["centre"]); v = im.copy()
+        cv2.ellipse(v, (tuple(a["centre"]), tuple(a["axes"]), a["angle"]), (0, 255, 0), 1)
+        cv2.circle(v, (int(xi[f]), int(yi[f])), 7, (0, 0, 255) if acc[f] else (0, 165, 255), 1)
+        crop = v[max(cy - 112, 0):cy + 112, max(cx - 112, 0):cx + 112]; crop = cv2.resize(crop, (224, 224))
+        cv2.putText(crop, f"w{k} {f * DT:.0f}s{'' if acc[f] else ' interp'}", (3, 14), 0, 0.42, (0, 0, 255), 1); row.append(crop)
+    tiles.append(np.hstack(row))
+cv2.imwrite(os.path.join(OUT, "QC", f"{LABEL}_QC_random_frames.jpg"), np.vstack(tiles), [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+# ---- extended figures ----
+cols6 = plt.cm.tab10(np.arange(10))
+fig, axs = plt.subplots(1, 4, figsize=(17, 3.8))
+specs = [("inter-bout interval (s)", lambda L: IBIS[L], np.linspace(0, 3, 31)),
+         ("bout distance (mm)", lambda L: BT[BT.larva == L].distance_mm.values, np.linspace(0, 12, 25)),
+         ("bout peak speed (mm/s, smoothed)", lambda L: BT[BT.larva == L].peak_speed_mm_s.values, np.linspace(0, 50, 26)),
+         ("turn angle between bouts (deg, + = clockwise)", lambda L: TURNS[L], np.linspace(-180, 180, 37))]
+for ax, (lab, fn, bins_) in zip(axs, specs):
+    for i, L in enumerate(S.larva):
+        v = fn(L)
+        if len(v) > 5:
+            h, e_ = np.histogram(np.clip(v, bins_[0], bins_[-1]), bins_, density=True)
+            ax.plot((e_[:-1] + e_[1:]) / 2, h, color=cols6[i], lw=1.2, label=f"well {S.well[i]}")
+    ax.set_xlabel(lab); ax.set_ylabel("density")
+axs[2].axvline(20, color="0.4", ls=":", lw=1); axs[0].legend(fontsize=7)
+fig.suptitle(f"{LABEL}: swim-bout kinematics per larva"); fig.tight_layout()
+fig.savefig(os.path.join(OUT, f"{LABEL}_bout_kinematics.png"), dpi=400); plt.close(fig)
+
+fig, ax = plt.subplots(figsize=(6.5, 3.8)); bot = np.zeros(len(S))
+ring_cols = ["ring 1 time % (0-25 % radius)", "ring 2 time % (25-50 % radius)", "ring 3 time % (50-75 % radius)", "ring 4 time % (75-100 % radius)"]
+for c, col in zip(ring_cols, ["#2c7bb6", "#abd9e9", "#fdae61", "#d7191c"]):
+    ax.bar(S.well, S[c], bottom=bot, color=col, label=c.replace(" time %", "")); bot += S[c].values
+for ref, lab in ((6.25, ""), (25, ""), (56.25, "")):
+    ax.axhline(ref, color="k", lw=0.6, ls=":")
+ax.set_xlabel("well"); ax.set_ylabel("% of time"); ax.set_ylim(0, 100); ax.legend(fontsize=7, loc="lower left", framealpha=0.9)
+ax.set_title(f"{LABEL}: time in 4 equal-width rings (dotted = random-swimming boundaries)", fontsize=9)
+fig.tight_layout(); fig.savefig(os.path.join(OUT, f"{LABEL}_ring_occupancy.png"), dpi=400); plt.close(fig)
+
+keys2 = ["wall-following index (tangential share of movement within 4 mm of wall)", "wall circling: laps along the wall",
+         "wall circling: clockwise % (camera view)", "centre crossings (wall to wall through inner zone)", "area explored % (1-mm grid)",
+         "wall coverage % (36 sectors at the wall)", "median inter-bout interval s", "fast bouts % of bouts",
+         "mean absolute turn angle between bouts deg", "meander deg/mm", "time within 1 mm of wall %", "longest inactive period s"]
+refs = {keys2[0]: 2 / np.pi, keys2[2]: 50}
+fig, axs = plt.subplots(2, 6, figsize=(16, 6.4))
+for c, ax in zip(keys2, axs.ravel()):
+    v = S[c].values.astype(float); ax.bar([0], [np.nanmean(v)], yerr=[pd.Series(v).sem()], color="#c9b3d9", capsize=4, width=0.6)
+    ax.scatter(np.random.default_rng(1).uniform(-0.15, 0.15, len(v)), v, s=14, color="k", zorder=3)
+    if c in refs: ax.axhline(refs[c], color="#c0392b", ls="--", lw=1)
+    ax.set_xticks([]); ax.set_xlim(-0.6, 0.6); ax.set_title(c, fontsize=7.5, wrap=True)
+fig.suptitle(f"{LABEL}: wall-following, exploration and bout parameters (mean ± SEM, dots = larvae; red dashed = chance)")
+fig.tight_layout(); fig.savefig(os.path.join(OUT, f"{LABEL}_extended_parameters.png"), dpi=400); plt.close(fig)
+
+fig, axs = plt.subplots(1, 3, figsize=(10, 3.6))
+for ax, (a_, b_, lab) in zip(axs, (("outer zone time % 0-5 min", "outer zone time % 5-10 min", "outer zone time %"),
+                                   ("distance mm 0-5 min", "distance mm 5-10 min", "distance (mm)"),
+                                   ("active time % 0-5 min", "active time % 5-10 min", "active time %"))):
+    for i in range(len(S)): ax.plot([0, 1], [S[a_][i], S[b_][i]], color=cols6[i], marker="o", lw=1)
+    ax.set_xticks([0, 1]); ax.set_xticklabels(["0-5 min", "5-10 min"]); ax.set_ylabel(lab); ax.set_xlim(-0.3, 1.3)
+fig.suptitle(f"{LABEL}: first vs second half of the test"); fig.tight_layout()
+fig.savefig(os.path.join(OUT, f"{LABEL}_first_vs_second_half.png"), dpi=400); plt.close(fig)
+
+DEFS = {
+    "outer zone time % / s": "time with the larva centroid outside the inner circle (radius = half the well radius); = thigmotaxis index",
+    "outer zone distance mm / outer distance % of total": "distance swum in the outer zone; and as % of all distance (distance-based thigmotaxis)",
+    "inner zone entries / latency / mean & max inner visit": "entries into the inner circle (>= 0.2 s), time to the first entry, duration of inner visits",
+    "wall preference index": "outer time % divided by the outer zone's area share (75 %); 1 = no preference, > 1 = wall preference",
+    "mean distance from wall / mean normalised distance from centre": "definition-free thigmotaxis measures (0 = centre, 1 = wall)",
+    "time within 1 / 2 mm of wall %": "wall contact (larva body width ~0.5 mm, so the centroid is <= 1-2 mm from the wall when touching it)",
+    "ring 1-4 time %": "time in four concentric rings of equal width (random swimming: 6.25, 18.75, 31.25, 43.75 %)",
+    "centre crossings": "inner-zone visits entered and left at least 90 deg apart around the well (crossing the open centre rather than a dip)",
+    "wall-following index": "within 4 mm of the wall, the share of movement parallel to the wall (tangential path / total path); random direction = 0.637",
+    "wall circling: laps / clockwise % / direction bias": "angle travelled around the well while in the outer ring (>= 75 % radius) during bouts, as laps; share clockwise (camera view); |cw-ccw|/(cw+ccw)",
+    "area explored % / wall coverage %": "% of the well's 1x1 mm cells visited; % of 36 angular sectors of the outer ring visited",
+    "total distance / mean speed / speed while moving / max speed": "distance during bouts (jitter-free); distance / 600 s; mean speed in bout frames; maximum of the 5-frame smoothed speed",
+    "active time % / number of bouts / bout frequency": "% of frames inside swim bouts; bouts = runs of smoothed speed > 2 mm/s",
+    "bout duration / distance / speed / peak speed": "per bout. At 30 fps with smoothing these are approximate (bout straightness is not reported: at this frame rate every bout looks straight)",
+    "fast (burst-like) bouts": "bouts whose smoothed peak speed exceeds 20 mm/s (~ the 90th percentile of all bouts); escape-type swims",
+    "inter-bout interval (mean, median, CV)": "time from the end of one bout to the start of the next (not across disturbances or long detection gaps)",
+    "turn angle / large turns / turn bias / meander": "change of heading between consecutive bouts (<= 5 s apart); % > 60 deg; (cw - ccw)/all; sum |turn| / total distance",
+    "latency to first swim bout / longest inactive period / inactive episodes >= 5 s": "onset of activity; longest period without a bout; number and total time of pauses >= 5 s",
+    "active time / speed in outer vs inner zone": "activity and swimming speed separately for the time spent in each zone",
+    "0-5 min vs 5-10 min": "outer time, distance and active time in the first and second half (paired Wilcoxon in 'Chance tests')",
+    "habituation slopes": "linear slope of the per-minute outer time % and distance across the 10 minutes",
+}
+DEF = pd.DataFrame({"parameter": list(DEFS), "definition": list(DEFS.values())})
+
+methods = pd.DataFrame({"item": [
+    "Test", "Video", "Larva numbering", "Tracking", "Arena / calibration", "Zones (primary)", "Zone sensitivity", "Zone changes",
+    "Distance / speed", "Swim bouts", "Inactivity", "Habituation", "Heatmaps", "Undetected frames", "Assumptions"], "definition": [
+    "Thigmotaxis (wall preference) of 5 dpf zebrafish larvae, one larva per well of a 6-well plate, top view, whole 10-min recording analysed",
+    f"{os.path.basename(VIDEO)}: {N} frames, {FPS:.2f} fps, {META['width']}x{META['height']} px",
+    "wells 1-3 = top row left to right, wells 4-6 = bottom row left to right (as seen in the video)",
+    "Background = per-pixel 90th percentile of ~600 frame triplets (keeps a larva resting in one place for most of the test "
+    "visible); the larva = darkest spot (background - frame, Gaussian sigma 1.2 px) in its well; accepted if >= 7 grey levels "
+    "darker (noise 3-6) or >= 5 and continuous with the track; isolated 1-3-frame jumps removed; undetected frames interpolated",
+    "Arena = inner wall of each well found in the background image (bright wall ridges along 120 rays, RANSAC ellipse whose "
+    "size is constrained to +-12 % of the plate median, since all wells of a plate are the same size), enlarged x 1.12 so that "
+    "its edge is where a larval centroid sits against the wall (in wells where the larva used the whole wall, 99 % of "
+    "positions lie within 1.11-1.14 x the ring). Independent of the larva's own behaviour, so a larva avoiding the wall does "
+    "not shrink its arena. Each ellipse is mapped to a circle of 34.8 mm diameter, correcting non-square pixels and perspective. "
+    "Detections outside 1.05 x the arena are ignored (debris / marks on the rim); static spots are left out of the noise estimate. Overlay: QC/arena_check.jpg",
+    "Inner zone = central circle of half the well diameter (radius 8.7 mm, 25 % of the area); outer zone = wall ring 8.7 mm wide. "
+    "Thigmotaxis index = % of time in the outer zone (uniform random swimming would give 75 %)",
+    "Equal-area split (inner radius 0.707 R = 12.3 mm; random = 50 %) and a fixed 4-mm wall band (~ one body length; random = 42 %) "
+    "in the sheet 'Zone sensitivity'. Mean distance from the wall is definition-free",
+    f"Counted only when the larva stays >= {MIN_ZONE_S} s in the new zone; latency of a larva that never entered = test duration",
+    f"5-frame median + 5-frame mean smoothed track; distance summed only during swim bouts (speed > {MOVE_MM_S} mm/s), so "
+    "position jitter is not counted (a resting larva's smoothed speed stays < 0.8 mm/s); mean speed = distance / test duration",
+    "Bout = run of frames with smoothed speed > 2 mm/s (gaps <= 2 frames merged, >= 2 frames long; not inside undetected gaps > 1 s, whose filled path counts as distance only); at 30 fps a larval bout "
+    "(~0.1-0.2 s) spans only 3-6 frames, so bout durations are approximate",
+    f"Inactive episodes = periods without any bout lasting >= {REST_MIN_S:.0f} s",
+    "Linear slope of the per-minute values (outer time %, distance) across the 10 minutes",
+    "0.25-mm bins, Gaussian smoothing sigma 0.6 mm, % of time per mm², common colour scale across larvae; 600 dpi PNG + PDF",
+    "Whole-plate disturbances (shadow, plate jolt or light flicker; > 0.5 % of plate pixels changed, +-0.5 s) at " + ", ".join(f"{a}-{b} s" for a, b in DISTURB_EPISODES) + ": positions in those frames treated as undetected. Local shadows and other second dark spots are handled by continuity tracking (3 candidates per frame; the larva track is followed, a new location is accepted only if confirmed in the next 3 frames "
+    "and reachable at <= 15 px + 9 px per elapsed frame). Frames where the larva was not detectable (mostly against the wall band, "
+    "where contrast is lowest; such gaps start and end at the wall) are filled in polar coordinates about the well centre "
+    "(radius and angle interpolated separately), so a larva lost at the wall stays at the wall. Detection coverage, longest "
+    "gap and outer-zone time on detected frames only are in the QC sheet",
+    ("Excluded wells: " + "; ".join(f"well {k}: {v}" for k, v in EXCL.items()) + ". " if EXCL else "") + "Well diameter 34.8 mm (standard 6-well plate) - if the plate differs, distances/speeds scale proportionally; zone % are unaffected"]})
+with pd.ExcelWriter(os.path.join(OUT, f"{LABEL}_thigmotaxis_results.xlsx")) as xw:
+    S.to_excel(xw, sheet_name="Per larva", index=False)
+    summary.to_excel(xw, sheet_name="Summary (mean, SEM)")
+    TESTS.to_excel(xw, sheet_name="Chance tests", index=False)
+    SE.to_excel(xw, sheet_name="Zone sensitivity", index=False)
+    PM.to_excel(xw, sheet_name="Per minute", index=False)
+    BT.to_excel(xw, sheet_name="All swim bouts", index=False)
+    DEF.to_excel(xw, sheet_name="Parameter definitions", index=False)
+    QC.to_excel(xw, sheet_name="QC", index=False)
+    QCX.to_excel(xw, sheet_name="All wells status", index=False)
+    methods.to_excel(xw, sheet_name="Methods", index=False)
+pd.set_option("display.width", 250)
+print(S[["larva", "outer zone time %", "outer zone distance mm", "inner zone entries", "latency to first inner entry s", "mean distance from wall mm",
+         "total distance mm", "active time %", "number of swim bouts", "mean bout distance mm"]].to_string(index=False))
+print(QC.to_string(index=False))
+print(SE[["larva", "zone definition", "outer zone time %"]].pivot(index="larva", columns="zone definition", values="outer zone time %").to_string())
